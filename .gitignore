@@ -1,6 +1,9 @@
 node_modules/
-logs/
+logs/*
+!logs/anchors-1207.txt
+!logs/decisions-2026-12-07.jsonl
 .env
 *.keypair.json
 wallet.json
 .DS_Store
+.muse-github-snapshot-sync.json

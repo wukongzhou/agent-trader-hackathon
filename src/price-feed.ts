@@ -18,6 +18,22 @@ interface CandleRow extends Array<number> {
   5: number; // volume
 }
 
+/** Fetch one candle page with retries (transient proxy/network blips). */
+async function fetchCandlePage(url: string): Promise<CandleRow[]> {
+  let lastErr: Error | null = null;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const res = await fetch(url, { headers: { "User-Agent": "polar-cipher-solana/0.1" } });
+      if (!res.ok) throw new Error(`coinbase candles ${res.status}`);
+      return (await res.json()) as CandleRow[];
+    } catch (e) {
+      lastErr = e as Error;
+      if (attempt < 3) await new Promise((r) => setTimeout(r, attempt * 2000));
+    }
+  }
+  throw lastErr ?? new Error("coinbase candles failed");
+}
+
 /** Fetch up to `count` most recent closed 1m bars, ascending by time. */
 export async function fetchCoinbaseBars(product = "BTC-USD", count = 400): Promise<Bar[]> {
   const bars: Bar[] = [];
@@ -25,9 +41,7 @@ export async function fetchCoinbaseBars(product = "BTC-USD", count = 400): Promi
   while (bars.length < count) {
     const start = end - 300 * 60; // Coinbase caps at 300 candles per call
     const url = `${COINBASE}/products/${product}/candles?granularity=60&start=${start}&end=${end}`;
-    const res = await fetch(url, { headers: { "User-Agent": "polar-cipher-solana/0.1" } });
-    if (!res.ok) throw new Error(`coinbase candles ${res.status}`);
-    const rows = (await res.json()) as CandleRow[];
+    const rows = await fetchCandlePage(url);
     if (rows.length === 0) break;
     for (const r of rows) {
       bars.push({ ts: r[0] * 1000, open: r[3], high: r[2], low: r[1], close: r[4], volume: r[5] });

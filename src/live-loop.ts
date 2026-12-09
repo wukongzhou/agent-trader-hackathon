@@ -12,18 +12,22 @@
 // anchors), and perp fills run on the simulated venue until a live devnet
 // perp venue is available; both facts are disclosed in the README.
 //
-// Usage: bun run src/live-loop.ts [--minutes 3] [--replay-only]
+// Usage: bun run src/live-loop.ts [--minutes 3] [--replay-only] [--news events.jsonl]
 import { Connection } from "@solana/web3.js";
 import { PolarCipherStrategy } from "./strategy.ts";
 import { fetchCoinbaseBars, fetchCoinbaseTicker, BarAggregator } from "./price-feed.ts";
 import { DevnetVenue } from "./solana/devnet-venue.ts";
 import { DecisionAnchor } from "./solana/anchor.ts";
 import { DecisionLog, type QuoteSnapshot } from "./decision-log.ts";
+import { NewsGate, applyNewsGate, loadNewsEvents } from "./news-signal.ts";
 import type { Bar } from "./strategy-core.ts";
 
 const args = process.argv.slice(2);
 const minutes = Number(args[args.indexOf("--minutes") + 1] ?? 3);
 const replayOnly = args.includes("--replay-only");
+const newsPath = args.includes("--news") ? args[args.indexOf("--news") + 1] : undefined;
+const newsGate = newsPath ? new NewsGate(loadNewsEvents(newsPath), 30) : null;
+if (newsGate) console.log(`[news] gate armed from ${newsPath} (high-severity events pause entries 30m)`);
 const SYMBOL = "BTC-PERP";
 const PRODUCT = "BTC-USD";
 const WARMUP = 300;
@@ -31,12 +35,35 @@ const BACKFILL = 420;
 
 async function main() {
   const connection = new Connection(process.env.SOLANA_RPC ?? "https://api.devnet.solana.com", "confirmed");
-  const slot = await connection.getSlot();
-  console.log(`[rpc] devnet slot=${slot}`);
+
+  // RPC tolerance: a proxy/RPC outage must degrade the audit layer, never
+  // kill the run. safeSlot returns the last known slot (0 = never read) and
+  // logs the failure; anchors that fail are queued and retried per bar.
+  let lastSlot = 0;
+  let slotFailures = 0;
+  const safeSlot = async (): Promise<number> => {
+    try {
+      lastSlot = await connection.getSlot();
+      return lastSlot;
+    } catch (e) {
+      slotFailures++;
+      if (slotFailures <= 3 || slotFailures % 30 === 0) {
+        console.log(`[rpc] getSlot failed (#${slotFailures}, using lastSlot=${lastSlot}): ${(e as Error).message.slice(0, 120)}`);
+      }
+      return lastSlot;
+    }
+  };
+
+  const slot = await safeSlot();
+  console.log(`[rpc] devnet slot=${slot}${slot === 0 ? " (RPC unreachable at startup — continuing, anchors will queue)" : ""}`);
 
   const anchor = DecisionAnchor.fromWalletFile(connection);
-  const balance = await anchor.balanceLamports();
-  console.log(`[anchor] wallet=${anchor.pubkey} balance=${balance} lamports (${balance >= 100_000 ? "funded" : "UNFUNDED — anchors will be marked, not sent"})`);
+  try {
+    const balance = await anchor.balanceLamports();
+    console.log(`[anchor] wallet=${anchor.pubkey} balance=${balance} lamports (${balance >= 100_000 ? "funded" : "UNFUNDED — anchors will be marked, not sent"})`);
+  } catch (e) {
+    console.log(`[anchor] wallet=${anchor.pubkey} balance unreadable (${(e as Error).message.slice(0, 120)}) — anchors will queue and retry`);
+  }
 
   console.log(`[feed] backfilling ${BACKFILL} ${PRODUCT} 1m bars...`);
   const history = await fetchCoinbaseBars(PRODUCT, BACKFILL);
@@ -53,16 +80,39 @@ async function main() {
   let decisions = 0;
   let fills = 0;
   let anchors = 0;
+  // Anchor backlog: hashes whose memo tx failed (RPC outage etc.) are
+  // retried once per subsequent bar until they land or the run ends; the
+  // decision log records every attempt, so the audit trail stays honest.
+  const pendingAnchors: { reasonHash: string; tag: string }[] = [];
+  const tryAnchor = async (reasonHash: string, tag: string): Promise<boolean> => {
+    const res = await anchor.anchor(reasonHash, SYMBOL, tag);
+    log.appendRaw({ type: "anchor", reasonHash, ...res });
+    if (res.status === "anchored") {
+      anchors++;
+      console.log(`[anchor] anchored sig=${res.signature}`);
+      return true;
+    }
+    if (res.status === "failed") {
+      console.log(`[anchor] failed (${res.error.slice(0, 100)}) — queued for retry`);
+      return false;
+    }
+    console.log(`[anchor] unfunded (balance=${res.balanceLamports}) — recorded, not queued`);
+    return true; // unfunded will not fix itself mid-run; do not queue
+  };
   const processBar = async (bar: Bar) => {
     const quote: QuoteSnapshot = {
       source: "coinbase-index",
       price: bar.close,
-      slot: await connection.getSlot(),
+      slot: await safeSlot(),
     };
     const barFills = venue.appendBar(bar, quote);
     fills += barFills.filter((f) => f.status === "filled").length;
     const account = await venue.getAccount();
-    const out = strat.decide(bar, account, barFills);
+    const rawOut = strat.decide(bar, account, barFills);
+    // News gate: high-severity headlines pause new entries (never exits).
+    // Blocked entries are logged + anchored below, same as real decisions.
+    const gate = newsGate ? newsGate.check(bar.ts) : null;
+    const { kept: out, blocked } = gate ? applyNewsGate(rawOut, gate) : { kept: rawOut, blocked: [] };
     for (const d of out) {
       await venue.place(d);
       decisions++;
@@ -76,18 +126,38 @@ async function main() {
       account,
       decisions: out,
     });
-    if (out.length > 0) {
-      const res = await anchor.anchor(entry.reasonHash, SYMBOL, out[0]!.tag);
-      log.appendRaw({ type: "anchor", reasonHash: entry.reasonHash, ...res });
-      if (res.status === "anchored") anchors++;
-      console.log(`[anchor] ${res.status}${res.status === "anchored" ? ` sig=${res.signature}` : ""}`);
+    if (blocked.length > 0 && gate?.event) {
+      log.appendRaw({
+        type: "news_gate",
+        reasonHash: entry.reasonHash,
+        blocked,
+        event: { ts: gate.event.ts, headline: gate.event.headline, source: gate.event.source },
+        windowMin: gate.windowMin,
+      });
+      console.log(`[news] blocked ${blocked.length} entr${blocked.length === 1 ? "y" : "ies"} — "${gate.event.headline}" (${gate.event.source})`);
+    }
+    if (out.length > 0 || blocked.length > 0) {
+      const tag = out[0]?.tag ?? "news-gate";
+      const settled = await tryAnchor(entry.reasonHash, tag);
+      if (!settled) pendingAnchors.push({ reasonHash: entry.reasonHash, tag });
     } else {
       console.log(`[bar] ts=${bar.ts} close=$${bar.close.toFixed(2)} equity=$${account.equityUsd.toFixed(2)} dd=${entry.risk.drawdownBp.toFixed(0)}bp hold`);
+    }
+    // One backlog retry per bar, oldest first.
+    if (pendingAnchors.length > 0) {
+      const next = pendingAnchors[0]!;
+      if (await tryAnchor(next.reasonHash, next.tag)) pendingAnchors.shift();
     }
   };
 
   console.log(`[replay] running ${history.length - WARMUP} recent bars through the strategy...`);
-  for (const bar of history.slice(WARMUP)) await processBar(bar);
+  for (const bar of history.slice(WARMUP)) {
+    try {
+      await processBar(bar);
+    } catch (e) {
+      console.log(`[replay] bar ts=${bar.ts} failed, continuing: ${(e as Error).message.slice(0, 160)}`);
+    }
+  }
 
   if (!replayOnly) {
     console.log(`[live] polling ticker for ${minutes} min...`);
@@ -105,8 +175,16 @@ async function main() {
     }
   }
 
+  // Final backlog drain: give queued anchors a last few attempts before
+  // reporting, so a recovered RPC still lands the receipts.
+  for (let round = 0; round < 3 && pendingAnchors.length > 0; round++) {
+    const next = pendingAnchors[0]!;
+    if (await tryAnchor(next.reasonHash, next.tag)) pendingAnchors.shift();
+    else await new Promise((r) => setTimeout(r, 3000));
+  }
+
   const final = await venue.getAccount();
-  console.log(JSON.stringify({ done: true, decisions, fills, anchors, finalAccount: final, fillLog: venue.fillLog }, null, 1));
+  console.log(JSON.stringify({ done: true, decisions, fills, anchors, pendingAnchors: pendingAnchors.map((p) => p.reasonHash), slotFailures, finalAccount: final, fillLog: venue.fillLog }, null, 1));
 }
 
 main().catch((e) => {
