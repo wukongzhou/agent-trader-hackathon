@@ -110,11 +110,45 @@ backtest simulator), while the audit layer is genuinely on-chain:
 decision hashes anchor to Solana devnet via the Memo program. This is
 disclosed here rather than dressed up as on-chain execution.
 
+## Long Tail: CoinGecko data layer + long-tail radar (added 2026-12-09)
+
+New functionality built after 2026-12-01 for the Superteam × CoinGecko
+Long Tail track (Trading & Financial Markets):
+
+- `src/coingecko-feed.ts` — CoinGecko data layer. OHLC bars
+  (`/coins/{id}/ohlc`) in the strategy's `Bar` shape so backtests and the
+  live loop can run on CoinGecko data next to the Coinbase layer; latest
+  price (`/simple/price`); markets snapshots (`/coins/markets`, 24h/7d
+  change fields) and trending search (`/search/trending`) as discovery
+  inputs. The API key is read from the `COINGECKO_API_KEY` environment
+  variable only (Demo/Analyst via `x-cg-demo-api-key`, Pro via
+  `x-cg-pro-api-key` with `COINGECKO_PRO=1`) and is never committed.
+- `src/long-tail-radar.ts` — long-tail liquidity radar. Scores CoinGecko
+  market rows outside the mega-cap head for tradable long-tail candidates:
+  hard filters on market cap, 24h volume, turnover (volume/market-cap)
+  and a momentum band that excludes crashes and blow-off tops; composite
+  score from turnover, 24h momentum, 7d trend confirmation and trending
+  presence, each hit carrying human-readable reasons. Radar snapshots are
+  plain JSON shaped for the decision log, so a snapshot hash can anchor
+  on Solana through the same Memo audit path as a trade decision.
+- `src/long-tail-radar-test.ts` — offline smoke test (12 checks, no
+  network or key needed): `bun run radar-test`.
+
+**Role of CoinGecko data:** CoinGecko is the discovery and cross-check
+layer — it finds where long-tail rotation is actually happening (volume,
+turnover, trending) and supplies independent OHLC/price data for the
+majors the strategy trades. **Solana usage:** unchanged audit spine —
+every radar snapshot and trade decision is hashed into the JSONL decision
+log and anchored to Solana devnet via the Memo program, so the radar's
+calls are tamper-evident and reproducible after the fact.
+
 ## Repo layout
 
 - `src/strategy.ts` — venue-agnostic Polar Cipher port (frozen logic)
 - `src/strategy-core.ts` — Bar / Decision / VenueAdapter contracts
 - `src/price-feed.ts` — Coinbase 1m backfill + live bar aggregation
+- `src/coingecko-feed.ts` — CoinGecko OHLC / price / markets / trending
+- `src/long-tail-radar.ts` — long-tail liquidity radar (Long Tail entry)
 - `src/solana/` — Drift devnet quotes, devnet venue adapter, probe
 - `src/decision-log.ts` — JSONL audit log
 - `src/live-loop.ts` — the running agent
